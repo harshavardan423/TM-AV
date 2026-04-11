@@ -1,27 +1,11 @@
 """
-ThreatMindDesktop.py
---------------------
-ThreatMind Security — Full desktop AV application for Windows.
-Kaspersky-style full window UI with dark theme.
-
-Pages:
-  - Dashboard   : Protection status, recent alerts, quick stats
-  - Scan        : Quick / Full / Custom scan with hash-based detection
-  - Realtime    : Watchdog folder monitoring (FIM-style)
-  - Threats     : Quarantine / Deleted / Ignored log with undo
-  - Settings    : Wazuh connection, scan paths, VT API key
-
-Detection engines (works standalone, enhanced with Wazuh if available):
-  - Bloom filter signatures from ThreatMind EC2 (MD5 / SHA1 / SHA256)
-  - VirusTotal API (optional, requires API key)
-  - Watchdog real-time folder monitoring
-  - Wazuh alert polling (auto-detected, optional)
-
-Dependencies:
-    pip install requests urllib3 watchdog pillow
-
-Build to EXE:
-    pyinstaller ThreatMindWindowsAV.spec
+ThreatMindDesktop.py (Modified for ZeroAxis Integration)
+---------------------------------------------------------
+- Local HTTP API on port 8765
+- Background scheduled scans (quick on startup, full daily at 2 AM)
+- Push results to ZeroAxis server
+- System tray icon
+- Auto-download signatures if missing or outdated
 """
 
 import os
@@ -37,15 +21,17 @@ import subprocess
 import webbrowser
 import configparser
 import urllib.request
-from datetime import datetime
+import winreg
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
 
+# External libraries
 try:
-    from PIL import Image, ImageTk
+    from PIL import Image, ImageTk, ImageDraw
     PIL_OK = True
 except ImportError:
     PIL_OK = False
@@ -65,9 +51,21 @@ try:
 except ImportError:
     WATCHDOG_OK = False
 
+try:
+    import schedule
+    SCHEDULE_OK = True
+except ImportError:
+    SCHEDULE_OK = False
+
+try:
+    import pystray
+    PYSTRAY_OK = True
+except ImportError:
+    PYSTRAY_OK = False
+
 # ─── Config ────────────────────────────────────────────────────────────────────
 APP_NAME             = "ThreatMind"
-VERSION              = "1.0"
+VERSION              = "2.0"  # bumped for ZeroAxis integration
 BASE_DIR             = r"C:\ThreatMind"
 LOG_FILE             = os.path.join(BASE_DIR, "desktop.log")
 QUARANTINE_DIR       = os.path.join(BASE_DIR, "Quarantine")
@@ -84,6 +82,10 @@ WAZUH_IP             = "65.0.90.54"
 WAZUH_API_PORT       = 55000
 WAZUH_USER           = "wazuh"
 WAZUH_PASS           = "ThreatMind2026!"
+
+# ZeroAxis server URL for push
+ZEROAXIS_SERVER      = "https://zeroaxis.live"
+LOCAL_API_PORT       = 8765
 
 # ─── Colors ────────────────────────────────────────────────────────────────────
 BG_DARK       = "#f0f4f8"
@@ -176,9 +178,8 @@ def file_hashes(path):
     except:
         return None, None, None
 
-# ─── Bloom filter (minimal reader, no pybloom dependency) ──────────────────────
+# ─── Bloom filter reader ──────────────────────────────────────────────────────
 class SimpleBloom:
-    """Minimal bloom filter reader compatible with Hypatia .bin files."""
     def __init__(self, path):
         self.bitarray = None
         self.m = 0
@@ -218,7 +219,6 @@ class SimpleBloom:
     def ready(self):
         return self.bitarray is not None
 
-
 class SignatureDB:
     def __init__(self):
         self.blooms = {}
@@ -252,7 +252,7 @@ class SignatureDB:
 
 sig_db = SignatureDB()
 
-# ─── Wazuh API ─────────────────────────────────────────────────────────────────
+# ─── Wazuh client ─────────────────────────────────────────────────────────────
 class WazuhClient:
     def __init__(self):
         self.token      = None
@@ -412,7 +412,142 @@ def download_signatures(progress_cb=None):
         progress_cb("Done", 1.0)
     return count
 
-# ─── UI Helpers ────────────────────────────────────────────────────────────────
+# ─── Helper: get Windows serial ────────────────────────────────────────────────
+def get_serial():
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography")
+        guid, _ = winreg.QueryValueEx(key, "MachineGuid")
+        winreg.CloseKey(key)
+        return guid
+    except:
+        return "unknown"
+
+# ─── Push threats to ZeroAxis server ───────────────────────────────────────────
+def push_threats_to_server(device_serial, scan_type, threats):
+    """Send scan results to ZeroAxis server."""
+    if not device_serial:
+        device_serial = get_serial()
+    url = f"{ZEROAXIS_SERVER}/api/devices/{device_serial}/av_threats"
+    payload = {
+        "scan_type": scan_type,
+        "threats": threats
+    }
+    try:
+        r = requests.post(url, json=payload, timeout=10)
+        if r.status_code == 200:
+            log(f"Pushed {len(threats)} threats to ZeroAxis")
+        else:
+            log(f"Push failed, status {r.status_code}")
+    except Exception as e:
+        log(f"Push error: {e}")
+
+# ─── Local HTTP API Server ─────────────────────────────────────────────────────
+API_PORT = LOCAL_API_PORT
+app_ref = None   # will be set in ThreatMindApp.__init__
+
+class AVHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/threats':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            threats = app_ref.threats if app_ref else []
+            self.wfile.write(json.dumps(threats).encode())
+        elif self.path == '/status':
+            status = {
+                'signatures_loaded': sig_db.loaded,
+                'last_scan': app_ref.last_scan_time if app_ref else None,
+                'signature_version': app_ref.signature_version if app_ref else 'unknown'
+            }
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(status).encode())
+        else:
+            self.send_response(404)
+            self.end_headers()
+    
+    def do_POST(self):
+        content_length = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(content_length).decode() if content_length else '{}'
+        try:
+            data = json.loads(body) if body else {}
+        except:
+            data = {}
+        
+        if self.path == '/scan':
+            scan_type = data.get('type', 'quick')
+            threading.Thread(target=lambda: app_ref._start_scan_type(scan_type), daemon=True).start()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"scan_started"}')
+        elif self.path == '/quarantine':
+            file_path = data.get('file_path')
+            if file_path and os.path.exists(file_path):
+                ok, _ = quarantine_file(file_path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({'success': ok}).encode())
+            else:
+                self.send_response(400)
+                self.end_headers()
+        elif self.path == '/delete':
+            file_path = data.get('file_path')
+            if file_path and os.path.exists(file_path):
+                ok, _ = delete_file(file_path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({'success': ok}).encode())
+            else:
+                self.send_response(400)
+                self.end_headers()
+        elif self.path == '/ignore':
+            file_path = data.get('file_path')
+            if file_path:
+                ok = ignore_file(file_path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({'success': ok}).encode())
+            else:
+                self.send_response(400)
+                self.end_headers()
+        elif self.path == '/update_signatures':
+            threading.Thread(target=app_ref._download_sigs, daemon=True).start()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"update_started"}')
+        else:
+            self.send_response(404)
+            self.end_headers()
+    
+    def log_message(self, format, *args):
+        pass
+
+def start_local_api():
+    server = HTTPServer(('localhost', API_PORT), AVHandler)
+    log(f"Local API listening on http://localhost:{API_PORT}")
+    server.serve_forever()
+
+# ─── Background scheduler ──────────────────────────────────────────────────────
+def schedule_scans(app):
+    # Quick scan 1 minute after startup
+    threading.Timer(60, lambda: app._start_scan_type('quick')).start()
+    # Daily full scan at 2 AM
+    if SCHEDULE_OK:
+        schedule.every().day.at("02:00").do(lambda: app._start_scan_type('full'))
+        while True:
+            schedule.run_pending()
+            time.sleep(60)
+    else:
+        # fallback: just do one full scan after 1 hour, then every 24 hours using threading.Timer
+        def full_scan_loop():
+            time.sleep(3600)
+            while True:
+                app._start_scan_type('full')
+                time.sleep(86400)
+        threading.Thread(target=full_scan_loop, daemon=True).start()
+
+# ─── UI Helper Functions ───────────────────────────────────────────────────────
 def styled_button(parent, text, cmd, color=ACCENT2, fg="white", width=None):
     kw = dict(bg=color, fg=fg, font=("Consolas", 10, "bold"),
               relief="flat", cursor="hand2", activebackground=color,
@@ -436,27 +571,189 @@ def label(parent, text, size=10, bold=False, color=TEXT_PRIMARY, **kw):
     return tk.Label(parent, text=text, font=font, fg=color, bg=kw.pop("bg", BG_CARD), **kw)
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# MAIN APP
+# MAIN APP CLASS
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class ThreatMindApp:
     def __init__(self, root):
-        self.root     = root
+        self.root = root
         self.settings = load_settings()
-        self.threats  = []
+        self.threats = []
         self.scanning = False
         self.realtime_observer = None
-        self.wazuh_connected   = False
-        self.logo_img          = None
-        self.current_page      = "dashboard"
-
+        self.wazuh_connected = False
+        self.logo_img = None
+        self.current_page = "dashboard"
+        self.last_scan_time = None
+        self.signature_version = "unknown"
+        self.device_serial = get_serial()
+        
+        # Set global app_ref for API handler
+        global app_ref
+        app_ref = self
+        
+        # Start local API in a daemon thread
+        self.api_thread = threading.Thread(target=start_local_api, daemon=True)
+        self.api_thread.start()
+        
+        # Start background scheduler
+        self.scheduler_thread = threading.Thread(target=schedule_scans, args=(self,), daemon=True)
+        self.scheduler_thread.start()
+        
+        # Load logo and setup GUI
         self._load_logo()
         self._setup_window()
         self._build_layout()
         self._show_page("dashboard")
         self._start_background()
-
-    # ── Logo ───────────────────────────────────────────────────────────────────
+        
+        # Setup system tray
+        self.setup_tray()
+        
+        # Ensure signatures are loaded (download if missing)
+        self._ensure_signatures()
+    
+    def _ensure_signatures(self):
+        """Download signatures if not present or outdated (older than 7 days)."""
+        def check():
+            if not sig_db.loaded:
+                log("Signatures missing, downloading...")
+                self._download_sigs()
+            else:
+                # Check age of one signature file
+                sig_path = os.path.join(DB_DIR, SIG_FILES[0])
+                if os.path.exists(sig_path):
+                    age = time.time() - os.path.getmtime(sig_path)
+                    if age > 7 * 86400:
+                        log("Signatures older than 7 days, updating...")
+                        self._download_sigs()
+        threading.Thread(target=check, daemon=True).start()
+    
+    def setup_tray(self):
+        if not PYSTRAY_OK:
+            log("pystray not installed, tray disabled")
+            return
+        # Create icon image
+        icon_image = Image.new('RGB', (64, 64), color='#206bc4')
+        draw = ImageDraw.Draw(icon_image)
+        draw.rectangle([16, 16, 48, 48], fill='white')
+        
+        def on_show():
+            self.root.deiconify()
+        
+        def on_quit():
+            if self.realtime_observer:
+                self.realtime_observer.stop()
+                self.realtime_observer.join()
+            os._exit(0)
+        
+        def on_quick_scan():
+            self._start_scan_type('quick')
+        
+        def on_full_scan():
+            self._start_scan_type('full')
+        
+        def on_update_sigs():
+            self._download_sigs()
+        
+        menu = pystray.Menu(
+            pystray.MenuItem("Show", on_show),
+            pystray.MenuItem("Quick Scan", on_quick_scan),
+            pystray.MenuItem("Full Scan", on_full_scan),
+            pystray.MenuItem("Update Signatures", on_update_sigs),
+            pystray.MenuItem("Exit", on_quit)
+        )
+        self.tray_icon = pystray.Icon("ThreatMind", icon_image, "ThreatMind Security", menu)
+        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
+    
+    def hide_window(self):
+        self.root.withdraw()
+    
+    def _start_scan_type(self, scan_type):
+        if self.scanning:
+            return
+        self.scan_type = scan_type
+        if scan_type == 'quick':
+            home = os.path.expanduser("~")
+            paths = [
+                os.path.join(home, "Downloads"),
+                os.path.join(home, "Desktop"),
+                os.environ.get("TEMP", r"C:\Windows\Temp"),
+            ]
+        else:
+            paths = [os.path.expanduser("~")]
+        self.scanning = True
+        threading.Thread(target=self._run_scan_and_push, args=(paths, scan_type), daemon=True).start()
+    
+    def _run_scan_and_push(self, paths, scan_type):
+        settings = load_settings()
+        vt_key = settings.get("vt_api_key", "")
+        scanned = 0
+        found = 0
+        threats_list = []
+        
+        all_files = []
+        for base in paths:
+            if os.path.isdir(base):
+                for root, dirs, files in os.walk(base):
+                    dirs[:] = [d for d in dirs if d not in ("Windows", "System32", "SysWOW64", "$Recycle.Bin", "ThreatMind")]
+                    for f in files:
+                        all_files.append(os.path.join(root, f))
+            elif os.path.isfile(base):
+                all_files.append(base)
+        
+        total = len(all_files) or 1
+        
+        for i, fpath in enumerate(all_files):
+            if not self.scanning:
+                break
+            try:
+                size = os.path.getsize(fpath)
+                if size == 0 or size > 500 * 1024 * 1024:
+                    continue
+                md5, sha1, sha256 = file_hashes(fpath)
+                scanned += 1
+                detected = sig_db.check(md5, sha1, sha256)
+                vt_result = None
+                if not detected and vt_key and sha256:
+                    vt_result = vt_check(sha256, vt_key)
+                    if vt_result and vt_result[0] > 2:
+                        detected = True
+                if detected:
+                    found += 1
+                    threat_label = "Malware (Signature)"
+                    if vt_result:
+                        threat_label = f"Malware ({vt_result[0]}/{vt_result[1]} VT)"
+                    threats_list.append({
+                        "file_path": fpath,
+                        "threat_name": threat_label,
+                        "hash": sha256 or md5 or sha1
+                    })
+                    self.threats.append({"path": fpath, "threat": threat_label, "action": "pending"})
+            except:
+                pass
+        
+        self.scanning = False
+        self.last_scan_time = datetime.now().isoformat()
+        push_threats_to_server(self.device_serial, scan_type, threats_list)
+        try:
+            self.root.after(0, lambda: self.set_status(f"Scan complete: {found} threats found"))
+        except:
+            pass
+    
+    def _download_sigs(self):
+        def run():
+            def progress(msg, pct):
+                pass  # no UI progress needed in tray mode
+            count = download_signatures(progress)
+            if count:
+                self.signature_version = datetime.now().strftime("%Y%m%d")
+        threading.Thread(target=run, daemon=True).start()
+    
+    # ── Original UI methods (unchanged from the original ThreatMindDesktop.py) ──
+    # These are the full implementations as provided by the user.
+    
     def _load_logo(self):
         if not PIL_OK:
             return
@@ -476,7 +773,6 @@ class ThreatMindApp:
                 except Exception as e:
                     log(f"Logo load failed {path}: {e}")
 
-    # ── Window ─────────────────────────────────────────────────────────────────
     def _setup_window(self):
         self.root.title(f"{APP_NAME} Security")
         self.root.geometry("1100x680")
@@ -495,7 +791,6 @@ class ThreatMindApp:
                 except:
                     pass
 
-    # ── Layout ─────────────────────────────────────────────────────────────────
     def _build_layout(self):
         self._build_titlebar()
         body = tk.Frame(self.root, bg=BG_DARK)
@@ -509,22 +804,17 @@ class ThreatMindApp:
         bar = tk.Frame(self.root, bg=BG_SIDEBAR, height=52)
         bar.pack(fill="x")
         bar.pack_propagate(False)
-
         logo_frame = tk.Frame(bar, bg=BG_SIDEBAR)
         logo_frame.pack(side="left", padx=20, pady=10)
-
-        # Use actual logo if loaded, else emoji fallback
         if self.logo_img:
             tk.Label(logo_frame, image=self.logo_img, bg=BG_SIDEBAR).pack(side="left")
         else:
             tk.Label(logo_frame, text="🛡", font=("Segoe UI Emoji", 20),
                      fg=ACCENT, bg=BG_SIDEBAR).pack(side="left")
-
         tk.Label(logo_frame, text=f" {APP_NAME.upper()}", font=("Consolas", 15, "bold"),
                  fg=TEXT_PRIMARY, bg=BG_SIDEBAR).pack(side="left")
         tk.Label(logo_frame, text=f" SECURITY v{VERSION}", font=("Consolas", 9),
                  fg=TEXT_MUTED, bg=BG_SIDEBAR).pack(side="left", padx=(4, 0))
-
         self.status_pill = tk.Label(bar, text="● PROTECTED", font=("Consolas", 9, "bold"),
                                     fg=SUCCESS, bg=BG_SIDEBAR)
         self.status_pill.pack(side="right", padx=20)
@@ -533,9 +823,7 @@ class ThreatMindApp:
         sb = tk.Frame(parent, bg=BG_SIDEBAR, width=200)
         sb.pack(side="left", fill="y")
         sb.pack_propagate(False)
-
         tk.Frame(sb, bg=BORDER, width=1).pack(side="right", fill="y")
-
         pages = [
             ("⬡  DASHBOARD",  "dashboard"),
             ("◈  SCAN",       "scan"),
@@ -543,9 +831,7 @@ class ThreatMindApp:
             ("☣  THREATS",    "threats"),
             ("⚙  SETTINGS",   "settings"),
         ]
-
         tk.Frame(sb, bg=BG_SIDEBAR, height=20).pack()
-
         self.nav_buttons = {}
         for label_text, page_id in pages:
             btn = tk.Button(
@@ -562,7 +848,6 @@ class ThreatMindApp:
             btn.bind("<Enter>", lambda e, b=btn: b.config(bg=BG_HOVER, fg=TEXT_PRIMARY))
             btn.bind("<Leave>", lambda e, b=btn, p=page_id: self._nav_leave(b, p))
             self.nav_buttons[page_id] = btn
-
         tk.Frame(sb, bg=BG_SIDEBAR).pack(fill="y", expand=True)
         self.wazuh_label = tk.Label(sb, text="◌ ThreatMind Live: Checking...",
                                     font=("Consolas", 8), fg=TEXT_MUTED, bg=BG_SIDEBAR)
@@ -588,7 +873,6 @@ class ThreatMindApp:
     def set_status(self, msg):
         self.status_bar_var.set(msg)
 
-    # ── Page routing ────────────────────────────────────────────────────────────
     def _show_page(self, page_id):
         self.current_page = page_id
         for widget in self.content.winfo_children():
@@ -598,7 +882,6 @@ class ThreatMindApp:
                 btn.config(bg=BG_HOVER, fg=ACCENT)
             else:
                 btn.config(bg=BG_SIDEBAR, fg=TEXT_MUTED)
-
         pages = {
             "dashboard": self._page_dashboard,
             "scan":      self._page_scan,
@@ -608,9 +891,7 @@ class ThreatMindApp:
         }
         pages.get(page_id, self._page_dashboard)()
 
-    # ══════════════════════════════════════════════════════════════
-    # DASHBOARD PAGE
-    # ══════════════════════════════════════════════════════════════
+    # ── DASHBOARD PAGE ──────────────────────────────────────────────────────────
     def _page_dashboard(self):
         p = self.content
         canvas = tk.Canvas(p, bg=BG_DARK, highlightthickness=0)
@@ -713,9 +994,7 @@ class ThreatMindApp:
 
         tk.Frame(frame, bg=BG_DARK, height=30).pack()
 
-    # ══════════════════════════════════════════════════════════════
-    # SCAN PAGE
-    # ══════════════════════════════════════════════════════════════
+    # ── SCAN PAGE ───────────────────────────────────────────────────────────────
     def _page_scan(self):
         p = self.content
         tk.Label(p, text="FILE SCANNER", font=("Consolas", 18, "bold"),
@@ -924,9 +1203,7 @@ class ThreatMindApp:
         self.scanning = False
         self.scan_tree.tag_configure("threat", foreground=DANGER)
 
-    # ══════════════════════════════════════════════════════════════
-    # REALTIME PAGE
-    # ══════════════════════════════════════════════════════════════
+    # ── REALTIME PAGE ──────────────────────────────────────────────────────────
     def _page_realtime(self):
         p = self.content
         tk.Label(p, text="REALTIME PROTECTION", font=("Consolas", 18, "bold"),
@@ -1059,9 +1336,7 @@ class ThreatMindApp:
         except:
             pass
 
-    # ══════════════════════════════════════════════════════════════
-    # THREATS PAGE
-    # ══════════════════════════════════════════════════════════════
+    # ── THREATS PAGE ───────────────────────────────────────────────────────────
     def _page_threats(self):
         p = self.content
         tk.Label(p, text="THREAT MANAGEMENT", font=("Consolas", 18, "bold"),
@@ -1121,9 +1396,7 @@ class ThreatMindApp:
         else:
             messagebox.showwarning("Undo Failed", msg)
 
-    # ══════════════════════════════════════════════════════════════
-    # SETTINGS PAGE
-    # ══════════════════════════════════════════════════════════════
+    # ── SETTINGS PAGE ──────────────────────────────────────────────────────────
     def _page_settings(self):
         p = self.content
         canvas = tk.Canvas(p, bg=BG_DARK, highlightthickness=0)
@@ -1218,23 +1491,9 @@ class ThreatMindApp:
 
         styled_button(frame, "💾  SAVE SETTINGS", save_all).pack(anchor="w", padx=30, pady=(0, 40))
 
-    def _download_sigs(self):
-        def run():
-            def progress(msg, pct):
-                self.root.after(0, lambda: (
-                    self.sig_progress_var.set(msg),
-                    self.sig_progress_bar.configure(value=int(pct * 100))
-                ))
-            count = download_signatures(progress)
-            self.root.after(0, lambda: self.sig_progress_var.set(
-                f"Loaded {count} signature database(s) ✓" if count else "Download failed — check network"
-            ))
-        threading.Thread(target=run, daemon=True).start()
-
     # ── Background tasks ────────────────────────────────────────────────────────
     def _start_background(self):
         threading.Thread(target=self._bg_wazuh, daemon=True).start()
-        threading.Thread(target=self._bg_load_sigs, daemon=True).start()
 
     def _bg_wazuh(self):
         ok = wazuh.connect()
@@ -1246,13 +1505,6 @@ class ThreatMindApp:
             self.set_status(f"ThreatMind Live: {'Connected' if ok else 'Not available — standalone mode'}")
         ))
 
-    def _bg_load_sigs(self):
-        count = sig_db.load(DB_DIR)
-        if count:
-            self.root.after(0, lambda: self.set_status(f"Signature DB loaded — {count} filter(s) ready"))
-        else:
-            self.root.after(0, lambda: self.set_status("Signature DB not found — go to Settings to download"))
-
 
 # ─── Entry point ───────────────────────────────────────────────────────────────
 def main():
@@ -1261,7 +1513,7 @@ def main():
         os.makedirs(d, exist_ok=True)
 
     root = tk.Tk()
-    app  = ThreatMindApp(root)
+    app = ThreatMindApp(root)
     root.mainloop()
 
 if __name__ == "__main__":

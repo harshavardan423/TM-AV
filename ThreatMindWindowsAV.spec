@@ -24,6 +24,8 @@ a = Analysis(
         'jaraco.text',
         'jaraco.functools',
         'jaraco.context',
+        'pystray',          # for system tray
+        'schedule',         # for background scheduler
     ],
     hookspath=[],
     hooksconfig={},
